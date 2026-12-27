@@ -1,0 +1,39 @@
+name: Intel Ventura build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: LewisOrton/tailremote
+          ref: v2.5.1
+
+      # Fall back to the software video encoder when no hardware encoder works.
+      - name: Enable software encoder fallback
+        run: |
+          f=macos/Sources/TailRemote/Media/TailRTCBackend+Video.swift
+          sed -i '' 's/ProcessInfo\.processInfo\.environment\["TAILREMOTE_ALLOW_SW_ENCODER"\] == "1" {/true {/' "$f"
+          if grep -q TAILREMOTE_ALLOW_SW_ENCODER "$f"; then echo "Patch did not apply"; exit 1; fi
+
+      - name: Build
+        run: |
+          ./tailrtc/scripts/build_mbedtls_min.sh
+          ./macos/build.sh --release
+
+      - name: Check and package
+        run: |
+          app=macos/.build/TailRemote.app
+          lipo -info "$app/Contents/MacOS/TailRemote"
+          "$app/Contents/MacOS/TailRemote" --version
+          ditto -c -k --keepParent "$app" TailRemote-intel.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TailRemote-intel
+          path: TailRemote-intel.zip
+          if-no-files-found: error
