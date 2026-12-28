@@ -13,12 +13,256 @@ jobs:
           repository: LewisOrton/tailremote
           ref: v2.5.1
 
-      # Fall back to the software video encoder when no hardware encoder works.
-      - name: Enable software encoder fallback
+      - name: Patch for Macs without Metal
         run: |
-          f=macos/Sources/TailRemote/Media/TailRTCBackend+Video.swift
-          sed -i '' 's/ProcessInfo\.processInfo\.environment\["TAILREMOTE_ALLOW_SW_ENCODER"\] == "1" {/true {/' "$f"
-          if grep -q TAILREMOTE_ALLOW_SW_ENCODER "$f"; then echo "Patch did not apply"; exit 1; fi
+          python3 - <<'PATCH'
+          import pathlib
+
+          def write(path, text):
+              pathlib.Path(path).write_text(text)
+
+          def sub(path, old, new, count=1):
+              p = pathlib.Path(path)
+              s = p.read_text()
+              found = s.count(old)
+              if found != count:
+                  raise SystemExit(f"Patch failed in {path}: expected {count}, found {found}: {old!r}")
+              p.write_text(s.replace(old, new))
+
+          write("macos/Sources/VirtualDisplay/include/TRLegacyCapture.h", '''#import <CoreGraphics/CoreGraphics.h>
+          #import <CoreVideo/CoreVideo.h>
+          #import <Foundation/Foundation.h>
+
+          NS_ASSUME_NONNULL_BEGIN
+          CF_IMPLICIT_BRIDGING_ENABLED
+
+          /// Screen capture through CGDisplayStream, for Macs without Metal.
+          @interface TRLegacyCapture : NSObject
+          - (nullable instancetype)initWithDisplay:(CGDirectDisplayID)display
+                                             width:(size_t)width
+                                            height:(size_t)height
+                                       pixelFormat:(uint32_t)pixelFormat
+                                        showCursor:(BOOL)showCursor
+                                          interval:(double)interval
+                                             queue:(dispatch_queue_t)queue
+                                           handler:(void (^)(CVPixelBufferRef buffer))handler
+              NS_SWIFT_NAME(init(display:width:height:pixelFormat:showCursor:interval:queue:handler:));
+          - (void)stop;
+          @end
+
+          CF_IMPLICIT_BRIDGING_DISABLED
+          NS_ASSUME_NONNULL_END
+          ''')
+
+          # The CGDisplayStream functions are looked up at run time: the macOS 15 SDK
+          # used by the build machine marks them obsolete.
+          write("macos/Sources/VirtualDisplay/TRLegacyCapture.m", r'''#import "TRLegacyCapture.h"
+          #import <IOSurface/IOSurface.h>
+          #include <dlfcn.h>
+          #include <stdatomic.h>
+          #include <string.h>
+
+          typedef void (^TRStreamHandler)(int32_t status, uint64_t time, IOSurfaceRef surface, const void *update);
+          typedef void *(*TRCreate)(uint32_t, size_t, size_t, int32_t, CFDictionaryRef, dispatch_queue_t, TRStreamHandler);
+          typedef int32_t (*TRControl)(void *);
+
+          static CFStringRef TRKey(const char *name) {
+              CFStringRef *value = (CFStringRef *)dlsym(RTLD_DEFAULT, name);
+              return value ? *value : NULL;
+          }
+
+          // The stream reuses its surfaces, so keep a private copy of each frame.
+          static CVPixelBufferRef TRCopy(IOSurfaceRef surface) {
+              size_t width = IOSurfaceGetWidth(surface), height = IOSurfaceGetHeight(surface);
+              NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+              CVPixelBufferRef out = NULL;
+              if (CVPixelBufferCreate(NULL, width, height, IOSurfaceGetPixelFormat(surface),
+                                      (__bridge CFDictionaryRef)attrs, &out) != kCVReturnSuccess) return NULL;
+              IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+              CVPixelBufferLockBaseAddress(out, 0);
+              size_t planes = IOSurfaceGetPlaneCount(surface);
+              for (size_t i = 0; i < (planes ? planes : 1); i++) {
+                  const uint8_t *src = planes ? IOSurfaceGetBaseAddressOfPlane(surface, i) : IOSurfaceGetBaseAddress(surface);
+                  uint8_t *dst = planes ? CVPixelBufferGetBaseAddressOfPlane(out, i) : CVPixelBufferGetBaseAddress(out);
+                  size_t srcRow = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, i) : IOSurfaceGetBytesPerRow(surface);
+                  size_t dstRow = planes ? CVPixelBufferGetBytesPerRowOfPlane(out, i) : CVPixelBufferGetBytesPerRow(out);
+                  size_t rows = planes ? IOSurfaceGetHeightOfPlane(surface, i) : height;
+                  for (size_t y = 0; y < rows; y++) {
+                      memcpy(dst + y * dstRow, src + y * srcRow, MIN(srcRow, dstRow));
+                  }
+              }
+              CVPixelBufferUnlockBaseAddress(out, 0);
+              IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+              return out;
+          }
+
+          @implementation TRLegacyCapture {
+              void *_stream;
+              TRControl _stopStream;
+              atomic_bool _stopped;
+          }
+
+          - (instancetype)initWithDisplay:(CGDirectDisplayID)display width:(size_t)width height:(size_t)height
+                              pixelFormat:(uint32_t)pixelFormat showCursor:(BOOL)showCursor interval:(double)interval
+                                    queue:(dispatch_queue_t)queue handler:(void (^)(CVPixelBufferRef))handler {
+              if (!(self = [super init])) return nil;
+              TRCreate create = (TRCreate)dlsym(RTLD_DEFAULT, "CGDisplayStreamCreateWithDispatchQueue");
+              TRControl start = (TRControl)dlsym(RTLD_DEFAULT, "CGDisplayStreamStart");
+              _stopStream = (TRControl)dlsym(RTLD_DEFAULT, "CGDisplayStreamStop");
+              if (!create || !start || !_stopStream) {
+                  NSLog(@"Legacy capture: CGDisplayStream is not available");
+                  return nil;
+              }
+              NSMutableDictionary *options = [NSMutableDictionary dictionary];
+              CFStringRef cursor = TRKey("kCGDisplayStreamShowCursor");
+              CFStringRef frameTime = TRKey("kCGDisplayStreamMinimumFrameTime");
+              if (cursor) options[(__bridge NSString *)cursor] = @(showCursor);
+              if (frameTime) options[(__bridge NSString *)frameTime] = @(interval);
+
+              __block BOOL reported = NO;
+              _stream = create(display, width, height, (int32_t)pixelFormat, (__bridge CFDictionaryRef)options, queue,
+                               ^(int32_t status, uint64_t time, IOSurfaceRef surface, const void *update) {
+                  if (status == 3) {  // stopped: no more callbacks
+                      if (self->_stream) { CFRelease(self->_stream); self->_stream = NULL; }
+                      return;
+                  }
+                  if (status != 0 || !surface || atomic_load(&self->_stopped)) return;
+                  CVPixelBufferRef buffer = TRCopy(surface);
+                  if (!buffer) return;
+                  if (!reported) {
+                      reported = YES;
+                      NSLog(@"Legacy capture: first frame %zux%zu", CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
+                  }
+                  handler(buffer);
+                  CVPixelBufferRelease(buffer);
+              });
+              if (!_stream) {
+                  NSLog(@"Legacy capture: could not create the stream (check Screen Recording permission)");
+                  return nil;
+              }
+              int32_t error = start(_stream);
+              if (error != 0) {
+                  NSLog(@"Legacy capture: start failed with error %d", error);
+                  CFRelease(_stream);
+                  _stream = NULL;
+                  return nil;
+              }
+              return self;
+          }
+
+          - (void)stop {
+              if (!atomic_exchange(&_stopped, true) && _stream) _stopStream(_stream);
+          }
+
+          @end
+          ''')
+
+          sub("macos/Package.swift",
+              '.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")',
+              '.linkedFramework("CoreGraphics"), .linkedFramework("Foundation"), .linkedFramework("CoreVideo"), .linkedFramework("IOSurface")')
+
+          cap = "macos/Sources/TailRemote/Media/MediaCapture.swift"
+          sub(cap, "import ScreenCaptureKit\n", "import ScreenCaptureKit\nimport VirtualDisplay\n")
+
+          sub(cap, "    private var activeStreamID: ObjectIdentifier?\n",
+              """    private var activeStreamID: ObjectIdentifier?
+              @MainActor private var legacy: TRLegacyCapture?
+              @MainActor private var legacyTimer: DispatchSourceTimer?
+
+              @MainActor
+              private func stopLegacy() {
+                  legacy?.stop()
+                  legacy = nil
+                  legacyTimer?.cancel()
+                  legacyTimer = nil
+              }
+
+              @MainActor
+              private func restartLegacy() {
+                  stopLegacy()
+                  guard let config else { return }
+                  (legacy, legacyTimer) = makeLegacy(
+                      display: displayID, width: config.width, height: config.height,
+                      pixelFormat: config.pixelFormat, showCursor: config.showsCursor, fps: fps)
+              }
+
+              // Not actor-isolated: both callbacks run on the capture queue.
+              private func makeLegacy(display: CGDirectDisplayID, width: Int, height: Int, pixelFormat: OSType,
+                                      showCursor: Bool, fps: Int) -> (TRLegacyCapture?, DispatchSourceTimer) {
+                  let capture = TRLegacyCapture(
+                      display: display, width: width, height: height, pixelFormat: pixelFormat,
+                      showCursor: showCursor, interval: 1.0 / Double(max(1, fps)), queue: queue
+                  ) { [weak self] image in
+                      guard let self, self.activeStreamID != nil, !self.queueColorTransition else { return }
+                      self.queueColor.tag(image)
+                      self.handleCapturedFrameLocked(image, timestampNs: Self.monotonicHostNs(), forceKeyFrame: false)
+                  }
+                  // A still screen produces no new frames, so resend until the viewer shows one.
+                  let timer = DispatchSource.makeTimerSource(queue: queue)
+                  timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+                  timer.setEventHandler { [weak self] in
+                      guard let self, self.awaitingFirstPicture, self.activeStreamID != nil,
+                            let image = self.lastPixelBuffer else { return }
+                      let keyframe = self.forceNextKeyframe
+                      self.forceNextKeyframe = false
+                      self.pushFrameLocked(image, timestampNs: Self.monotonicHostNs(), forceKeyFrame: keyframe)
+                  }
+                  timer.resume()
+                  return (capture, timer)
+              }
+          """)
+
+          sub(cap, "        transport.advanceVideoEncoderGeneration()\n        let current = stream\n",
+              "        transport.advanceVideoEncoderGeneration()\n        stopLegacy()\n        let current = stream\n")
+
+          # prepare()
+          sub(cap, "        self.config = config\n        self.stream = stream\n",
+              "        self.config = config\n        self.stream = stream\n        restartLegacy()\n")
+
+          # refreshGeometry()
+          sub(cap, """            if gamutChanged {
+                          applyDisplayState(color: color, fps: self.fps)
+                      }
+          """, """            if gamutChanged {
+                          applyDisplayState(color: color, fps: self.fps)
+                      }
+                      restartLegacy()
+          """)
+
+          # switchDisplay()
+          sub(cap, """            try await stream.updateContentFilter(filter)
+                  } catch {
+                      self.displayID = prevDisplayID""", """            try await stream.updateContentFilter(filter)
+                      restartLegacy()
+                  } catch {
+                      self.displayID = prevDisplayID""")
+
+          # update()
+          sub(cap, """            config.showsCursor = showCursor
+                  }
+                  try await stream.updateConfiguration(config)
+              }
+          """, """            config.showsCursor = showCursor
+                  }
+                  try await stream.updateConfiguration(config)
+                  restartLegacy()
+              }
+          """)
+
+          # ScreenCaptureKit video frames are ignored; audio capture is separate.
+          sub(cap, "        guard activeStreamID == ObjectIdentifier(stream), !queueColorTransition else { return }\n",
+              "        return\n        guard activeStreamID == ObjectIdentifier(stream), !queueColorTransition else { return }\n")
+
+          video = "macos/Sources/TailRemote/Media/TailRTCBackend+Video.swift"
+          # Allow the software encoder when no hardware encoder works.
+          sub(video, 'ProcessInfo.processInfo.environment["TAILREMOTE_ALLOW_SW_ENCODER"] == "1" {', "true {")
+          sub(video, "        guard status == noErr, let created = newSession else {\n            encBox.detach()\n",
+              """        guard status == noErr, let created = newSession else {
+                      NSLog("Legacy capture: video encoder creation failed %d", status)
+                      encBox.detach()
+          """)
+          print("Patched")
+          PATCH
 
       - name: Build
         run: |
