@@ -1,4 +1,4 @@
-name: Intel Ventura build
+name: Intel Ventura non-Metal build
 on: workflow_dispatch
 
 permissions:
@@ -6,7 +6,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    env:
+      ARCH: x86_64  # cross-compile for Intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,18 +102,83 @@ jobs:
               void *_stream;
               TRControl _stopStream;
               atomic_bool _stopped;
+              atomic_bool _gotFrame;
+              dispatch_queue_t _queue;
+              dispatch_source_t _timer;
+              NSData *_previous;
+          }
+
+          // Second fallback: take a screenshot, scaled to the requested size.
+          - (CVPixelBufferRef)screenshot:(CGDirectDisplayID)display width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED {
+              typedef CGImageRef (*TRShot)(uint32_t);
+              TRShot shot = (TRShot)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+              CGImageRef image = shot ? shot(display) : NULL;
+              if (!image) return NULL;
+              NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+              CVPixelBufferRef out = NULL;
+              if (CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA,
+                                      (__bridge CFDictionaryRef)attrs, &out) != kCVReturnSuccess) {
+                  CGImageRelease(image);
+                  return NULL;
+              }
+              CVPixelBufferLockBaseAddress(out, 0);
+              void *base = CVPixelBufferGetBaseAddress(out);
+              size_t row = CVPixelBufferGetBytesPerRow(out);
+              CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+              CGContextRef context = CGBitmapContextCreate(base, width, height, 8, row, space,
+                  (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+              BOOL changed = NO;
+              if (context) {
+                  CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+                  // Skip identical frames so a still screen costs little to encode.
+                  changed = !_previous || _previous.length != row * height || memcmp(_previous.bytes, base, row * height) != 0;
+                  if (changed) _previous = [NSData dataWithBytes:base length:row * height];
+                  CGContextRelease(context);
+              }
+              CGColorSpaceRelease(space);
+              CVPixelBufferUnlockBaseAddress(out, 0);
+              CGImageRelease(image);
+              if (!changed) { CVPixelBufferRelease(out); return NULL; }
+              return out;
+          }
+
+          - (void)startScreenshots:(CGDirectDisplayID)display width:(size_t)width height:(size_t)height
+                          interval:(double)interval handler:(void (^)(CVPixelBufferRef))handler {
+              if (atomic_load(&_stopped) || _timer) return;
+              NSLog(@"Legacy capture: using screenshots");
+              _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+              uint64_t step = (uint64_t)(MAX(interval, 1.0 / 30) * NSEC_PER_SEC);
+              dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, step, step / 10);
+              __block BOOL reported = NO;
+              dispatch_source_set_event_handler(_timer, ^{
+                  if (atomic_load(&self->_stopped)) return;
+                  CVPixelBufferRef buffer = [self screenshot:display width:width height:height];
+                  if (!buffer) return;
+                  if (!reported) {
+                      reported = YES;
+                      NSLog(@"Legacy capture: first screenshot frame");
+                  }
+                  handler(buffer);
+                  CVPixelBufferRelease(buffer);
+              });
+              dispatch_resume(_timer);
           }
 
           - (instancetype)initWithDisplay:(CGDirectDisplayID)display width:(size_t)width height:(size_t)height
                               pixelFormat:(uint32_t)pixelFormat showCursor:(BOOL)showCursor interval:(double)interval
                                     queue:(dispatch_queue_t)queue handler:(void (^)(CVPixelBufferRef))handler {
               if (!(self = [super init])) return nil;
+              _queue = queue;
+              NSLog(@"Legacy capture: starting %zux%zu", width, height);
               TRCreate create = (TRCreate)dlsym(RTLD_DEFAULT, "CGDisplayStreamCreateWithDispatchQueue");
               TRControl start = (TRControl)dlsym(RTLD_DEFAULT, "CGDisplayStreamStart");
               _stopStream = (TRControl)dlsym(RTLD_DEFAULT, "CGDisplayStreamStop");
               if (!create || !start || !_stopStream) {
                   NSLog(@"Legacy capture: CGDisplayStream is not available");
-                  return nil;
+                  dispatch_async(queue, ^{
+                      [self startScreenshots:display width:width height:height interval:interval handler:handler];
+                  });
+                  return self;
               }
               NSMutableDictionary *options = [NSMutableDictionary dictionary];
               CFStringRef cursor = TRKey("kCGDisplayStreamShowCursor");
@@ -126,9 +193,10 @@ jobs:
                       if (self->_stream) { CFRelease(self->_stream); self->_stream = NULL; }
                       return;
                   }
-                  if (status != 0 || !surface || atomic_load(&self->_stopped)) return;
+                  if (status != 0 || !surface || atomic_load(&self->_stopped) || self->_timer) return;
                   CVPixelBufferRef buffer = TRCopy(surface);
                   if (!buffer) return;
+                  atomic_store(&self->_gotFrame, true);
                   if (!reported) {
                       reported = YES;
                       NSLog(@"Legacy capture: first frame %zux%zu", CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
@@ -136,22 +204,28 @@ jobs:
                   handler(buffer);
                   CVPixelBufferRelease(buffer);
               });
-              if (!_stream) {
-                  NSLog(@"Legacy capture: could not create the stream (check Screen Recording permission)");
-                  return nil;
-              }
-              int32_t error = start(_stream);
+              int32_t error = _stream ? start(_stream) : -1;
               if (error != 0) {
-                  NSLog(@"Legacy capture: start failed with error %d", error);
-                  CFRelease(_stream);
-                  _stream = NULL;
-                  return nil;
+                  NSLog(@"Legacy capture: stream failed with error %d", error);
+                  if (_stream) { CFRelease(_stream); _stream = NULL; }
+              } else {
+                  NSLog(@"Legacy capture: stream started");
               }
+              dispatch_time_t wait = dispatch_time(DISPATCH_TIME_NOW, error == 0 ? 2 * NSEC_PER_SEC : 0);
+              dispatch_after(wait, queue, ^{
+                  if (!atomic_load(&self->_gotFrame)) {
+                      [self startScreenshots:display width:width height:height interval:interval handler:handler];
+                  }
+              });
               return self;
           }
 
           - (void)stop {
-              if (!atomic_exchange(&_stopped, true) && _stream) _stopStream(_stream);
+              if (atomic_exchange(&_stopped, true)) return;
+              dispatch_async(_queue, ^{
+                  if (self->_timer) { dispatch_source_cancel(self->_timer); self->_timer = nil; }
+                  if (self->_stream) self->_stopStream(self->_stream);
+              });
           }
 
           @end
@@ -261,6 +335,16 @@ jobs:
                       NSLog("Legacy capture: video encoder creation failed %d", status)
                       encBox.detach()
           """)
+          sub(video, "    let rtpTs90k = UInt32(truncatingIfNeeded: refconBits >> 32)\n",
+              "    let rtpTs90k = UInt32(truncatingIfNeeded: refconBits >> 32)\n"
+              "    if status != noErr { NSLog(\"Legacy capture: encoder output error %d\", status) }\n")
+          sub(video, "        if encStatus != noErr && shouldForceKF {\n",
+              "        if encStatus != noErr { NSLog(\"Legacy capture: encode error %d\", encStatus) }\n"
+              "        if encStatus != noErr && shouldForceKF {\n")
+          sub(video, "        guard let block = CMSampleBufferGetDataBuffer(sample),\n",
+              "        if forLoggingFirstSample { forLoggingFirstSample = false; NSLog(\"Legacy capture: first encoded frame\") }\n"
+              "        guard let block = CMSampleBufferGetDataBuffer(sample),\n")
+          write(video, pathlib.Path(video).read_text() + "\nnonisolated(unsafe) private var forLoggingFirstSample = true\n")
           print("Patched")
           PATCH
 
@@ -272,8 +356,7 @@ jobs:
       - name: Check and package
         run: |
           app=macos/.build/TailRemote.app
-          lipo -info "$app/Contents/MacOS/TailRemote"
-          "$app/Contents/MacOS/TailRemote" --version
+          lipo "$app/Contents/MacOS/TailRemote" -verify_arch x86_64
           ditto -c -k --keepParent "$app" TailRemote-intel.zip
 
       - uses: actions/upload-artifact@v4
