@@ -345,6 +345,73 @@ jobs:
               "        if forLoggingFirstSample { forLoggingFirstSample = false; NSLog(\"Legacy capture: first encoded frame\") }\n"
               "        guard let block = CMSampleBufferGetDataBuffer(sample),\n")
           write(video, pathlib.Path(video).read_text() + "\nnonisolated(unsafe) private var forLoggingFirstSample = true\n")
+          # On Macs without Metal, ScreenCaptureKit never answers. Keep it out of the video path.
+          def cut(path, start, end, new, after=""):
+              s = pathlib.Path(path).read_text()
+              base = s.index(after) if after else 0
+              a = s.index(start, base)
+              b = s.index(end, a) + len(end)
+              write(path, s[:a] + new + s[b:])
+
+          sub(cap, "@MainActor private(set) var stream: SCStream?", "@MainActor private(set) var stream: LegacyStream?")
+          sub(cap, "func detachStream() -> SCStream? {", "func detachStream() -> LegacyStream? {")
+          sub(cap, "func removeOutput(from stream: SCStream) {\n        try? stream.removeStreamOutput(self, type: .screen)\n",
+              "func removeOutput(from stream: LegacyStream) {\n")
+          sub(cap, "final class MediaCapture: NSObject,", """// Stands in for SCStream; the frames come from TRLegacyCapture.
+          final class LegacyStream: Sendable {
+              func startCapture() async throws {}
+              func stopCapture() async throws {}
+          }
+
+          final class MediaCapture: NSObject,""")
+
+          # prepare()
+          prep = "    func prepare(displayID: CGDirectDisplayID, fps: Int, limits: CaptureLimits,"
+          cut(cap, "        let content = try await SCShareableContent", "displayID: displayID)\n        let color",
+              """        NSLog("Legacy capture: preparing display %u", displayID)
+                  guard CGDisplayIsOnline(displayID) != 0 else {
+                      throw MediaError("The selected display is no longer available.")
+                  }
+                  let (pixelWidth, pixelHeight) = Self.screenPixels(displayID)
+                  let color""", after=prep)
+          cut(cap, "        let stream = SCStream(filter: filter", "        restartLegacy()\n", """        let stream = LegacyStream()
+                  activateStream(ObjectIdentifier(stream), color: color)
+                  try Task.checkCancellation()
+                  self.config = config
+                  self.stream = stream
+                  restartLegacy()
+          """, after=prep)
+
+          # refreshGeometry()
+          geo = "    func refreshGeometry() async throws {"
+          cut(cap, "        let content = try await SCShareableContent", "displayID: displayID)\n        let color",
+              """        guard CGDisplayIsOnline(displayID) != 0 else { return }
+                  let (pixelWidth, pixelHeight) = Self.screenPixels(displayID)
+                  let color""", after=geo)
+          sub(cap, "            try await stream.updateContentFilter(filter)\n            try await stream.updateConfiguration(config)\n", "")
+
+          # switchDisplay()
+          switch = "    func switchDisplay(to newDisplayID"
+          cut(cap, "        let content = try await SCShareableContent", "displayID: newDisplayID)\n        let color",
+              """        guard CGDisplayIsOnline(newDisplayID) != 0 else { throw MediaError("Display not found.") }
+                  let (pixelWidth, pixelHeight) = Self.screenPixels(newDisplayID)
+                  let color""", after=switch)
+          sub(cap, "            try await stream.updateConfiguration(config)\n            configUpdated = true\n", "            configUpdated = true\n")
+          sub(cap, "            try await stream.updateContentFilter(filter)\n            restartLegacy()\n", "            restartLegacy()\n")
+          sub(cap, "                    try await stream.updateConfiguration(config)\n                    applyDisplayState", "                    applyDisplayState")
+
+          # update()
+          sub(cap, "        try await stream.updateConfiguration(config)\n        restartLegacy()\n", "        restartLegacy()\n")
+
+          sub(cap, "    private func applyFittedSize(to config: SCStreamConfiguration) {", """    private static func screenPixels(_ displayID: CGDirectDisplayID) -> (Int, Int) {
+                  let mode = CGDisplayCopyDisplayMode(displayID)
+                  let width = mode?.pixelWidth ?? CGDisplayPixelsWide(displayID)
+                  let height = mode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+                  return (max(2, width / 2 * 2), max(2, height / 2 * 2))
+              }
+
+              private func applyFittedSize(to config: SCStreamConfiguration) {""")
+
           print("Patched")
           PATCH
 
