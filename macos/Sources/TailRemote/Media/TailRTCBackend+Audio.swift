@@ -197,8 +197,7 @@ final class TailRTCSystemAudioOutput: NSObject, SCStreamOutput {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio,
-              sampleBuffer.isValid,
+        guard sampleBuffer.isValid,
               sampleBuffer.numSamples > 0,
               let asbd = sampleBuffer.formatDescription?.audioStreamBasicDescription,
               asbd.mFormatID == kAudioFormatLinearPCM,
@@ -260,49 +259,19 @@ extension TailRTCSession {
             self?.pushAudioPCM(pcm, hostTime: hostTime)
         }
         systemAudioOutput = output
+        // Capturing system audio needs macOS 13.
         systemAudioCaptureTask = Task {
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            try Task.checkCancellation()
-            guard let display = content.displays.first else {
-                throw MediaError("No display available for system audio capture.")
-            }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let config = SCStreamConfiguration()
-            config.width = 2
-            config.height = 2
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-            config.capturesAudio = true
-            config.excludesCurrentProcessAudio = true
-            config.sampleRate = 48_000
-            config.channelCount = 2
-
-            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-            try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: output.queue)
-            if Task.isCancelled {
-                try? stream.removeStreamOutput(output, type: .audio)
-                throw CancellationError()
-            }
-            try await stream.startCapture()
-            if Task.isCancelled {
-                try? await stream.stopCapture()
-                try? stream.removeStreamOutput(output, type: .audio)
-                throw CancellationError()
-            }
-            return stream
+            throw MediaError("System audio needs macOS 13 or later.")
         }
     }
 
     @MainActor
     private func stopSystemAudioCapture() {
-        let output = systemAudioOutput
         if let task = systemAudioCaptureTask {
             task.cancel()
             Task {
                 if let stream = try? await task.value {
                     try? await stream.stopCapture()
-                    if let output {
-                        try? stream.removeStreamOutput(output, type: .audio)
-                    }
                 }
             }
         }
