@@ -18,6 +18,7 @@ private func tailrtcVTOutputCallback(
     let wasForcedKeyFrame = (refconBits & 1) != 0
     let encodeStartUs = (refconBits >> 1) & 0x7FFF_FFFF
     let rtpTs90k = UInt32(truncatingIfNeeded: refconBits >> 32)
+    if status != noErr { NSLog("Legacy capture: encoder output error %d", status) }
     if status == noErr, infoFlags.contains(.frameDropped) {
         if wasForcedKeyFrame {
             session.armKeyFrameAfterDrop()
@@ -239,7 +240,7 @@ extension TailRTCSession {
             )
         }
         if (status != noErr || newSession == nil),
-           ProcessInfo.processInfo.environment["TAILREMOTE_ALLOW_SW_ENCODER"] == "1" {
+           true {
             newSession = nil
             status = VTCompressionSessionCreate(
                 allocator: nil,
@@ -255,6 +256,7 @@ extension TailRTCSession {
             )
         }
         guard status == noErr, let created = newSession else {
+            NSLog("Legacy capture: video encoder creation failed %d", status)
             encBox.detach()
             encBoxRef.release()
             return (nil, oldEncoder, false)
@@ -515,12 +517,14 @@ extension TailRTCSession {
             sourceFrameRefcon: sourceRefcon,
             infoFlagsOut: nil
         )
+        if encStatus != noErr { NSLog("Legacy capture: encode error %d", encStatus) }
         if encStatus != noErr && shouldForceKF {
             armKeyFrame()
         }
     }
 
     fileprivate func handleEncodedSample(_ sample: CMSampleBuffer, rtpTs90k: UInt32, encodeDurationNs: UInt64) {
+        if forLoggingFirstSample { forLoggingFirstSample = false; NSLog("Legacy capture: first encoded frame") }
         guard let block = CMSampleBufferGetDataBuffer(sample),
               let format = CMSampleBufferGetFormatDescription(sample) else { return }
 
@@ -668,3 +672,5 @@ extension TailRTCSession {
         }
     }
 }
+
+private var forLoggingFirstSample = true

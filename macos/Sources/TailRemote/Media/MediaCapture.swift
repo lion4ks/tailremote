@@ -1,5 +1,6 @@
 import CoreMedia
 import ScreenCaptureKit
+import VirtualDisplay
 import VideoToolbox
 
 struct MediaError: LocalizedError {
@@ -63,10 +64,16 @@ struct H264HighLevel {
     }
 }
 
+// Stands in for SCStream; the frames come from TRLegacyCapture.
+final class LegacyStream: Sendable {
+    func startCapture() async throws {}
+    func stopCapture() async throws {}
+}
+
 final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let transport: TailRTCSession
     private let queue = DispatchQueue(label: "TailRemote.capture", qos: .userInteractive)
-    @MainActor private(set) var stream: SCStream?
+    @MainActor private(set) var stream: LegacyStream?
     @MainActor private var config: SCStreamConfiguration?
     private var nativePixelSize = (width: 2, height: 2)
     private var fps = 60
@@ -107,6 +114,50 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var dropRetryTimer: DispatchSourceTimer?
     private var inPostStopPhase = false
     private var activeStreamID: ObjectIdentifier?
+    @MainActor private var legacy: TRLegacyCapture?
+    @MainActor private var legacyTimer: DispatchSourceTimer?
+
+    @MainActor
+    private func stopLegacy() {
+        legacy?.stop()
+        legacy = nil
+        legacyTimer?.cancel()
+        legacyTimer = nil
+    }
+
+    @MainActor
+    private func restartLegacy() {
+        stopLegacy()
+        guard let config else { return }
+        (legacy, legacyTimer) = makeLegacy(
+            display: displayID, width: config.width, height: config.height,
+            pixelFormat: config.pixelFormat, showCursor: config.showsCursor, fps: fps)
+    }
+
+    // Not actor-isolated: both callbacks run on the capture queue.
+    private func makeLegacy(display: CGDirectDisplayID, width: Int, height: Int, pixelFormat: OSType,
+                            showCursor: Bool, fps: Int) -> (TRLegacyCapture?, DispatchSourceTimer) {
+        let capture = TRLegacyCapture(
+            display: display, width: width, height: height, pixelFormat: pixelFormat,
+            showCursor: showCursor, interval: 1.0 / Double(max(1, fps)), queue: queue
+        ) { [weak self] image in
+            guard let self, self.activeStreamID != nil, !self.queueColorTransition else { return }
+            self.queueColor.tag(image)
+            self.handleCapturedFrameLocked(image, timestampNs: Self.monotonicHostNs(), forceKeyFrame: false)
+        }
+        // A still screen produces no new frames, so resend until the viewer shows one.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.awaitingFirstPicture, self.activeStreamID != nil,
+                  let image = self.lastPixelBuffer else { return }
+            let keyframe = self.forceNextKeyframe
+            self.forceNextKeyframe = false
+            self.pushFrameLocked(image, timestampNs: Self.monotonicHostNs(), forceKeyFrame: keyframe)
+        }
+        timer.resume()
+        return (capture, timer)
+    }
 
     deinit {
         settleTimer?.cancel()
@@ -149,8 +200,9 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     @MainActor
-    func detachStream() -> SCStream? {
+    func detachStream() -> LegacyStream? {
         transport.advanceVideoEncoderGeneration()
+        stopLegacy()
         let current = stream
         stream = nil
         config = nil
@@ -173,8 +225,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     @MainActor
-    func removeOutput(from stream: SCStream) {
-        try? stream.removeStreamOutput(self, type: .screen)
+    func removeOutput(from stream: LegacyStream) {
     }
 
     func requestKeyframe() {
@@ -311,13 +362,11 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         self.maxSize = maxSize
         self.showCursor = showCursor
         self.displayID = displayID
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        try Task.checkCancellation()
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+        NSLog("Legacy capture: preparing display %u", displayID)
+        guard CGDisplayIsOnline(displayID) != 0 else {
             throw MediaError("The selected display is no longer available.")
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
+        let (pixelWidth, pixelHeight) = Self.screenPixels(displayID)
         let color = MediaColor.capture(displayID: displayID, hdr: transport.hdrNegotiated)
         let config = SCStreamConfiguration()
         nativePixelSize = (pixelWidth, pixelHeight)
@@ -331,22 +380,12 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         DispatchQueue.global(qos: .userInteractive).async {
             transport.prepareVideoEncoder(width: width, height: height, color: color, generation: generation)
         }
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        let streamID = ObjectIdentifier(stream)
-        activateStream(streamID, color: color)
-        do {
-            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        } catch {
-            clearActiveStream(matching: streamID)
-            throw error
-        }
-        if Task.isCancelled {
-            clearActiveStream(matching: streamID)
-            try? stream.removeStreamOutput(self, type: .screen)
-            throw CancellationError()
-        }
+        let stream = LegacyStream()
+        activateStream(ObjectIdentifier(stream), color: color)
+        try Task.checkCancellation()
         self.config = config
         self.stream = stream
+        restartLegacy()
     }
 
     @MainActor
@@ -391,6 +430,13 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return (w, h)
     }
 
+    private static func screenPixels(_ displayID: CGDirectDisplayID) -> (Int, Int) {
+        let mode = CGDisplayCopyDisplayMode(displayID)
+        let width = mode?.pixelWidth ?? CGDisplayPixelsWide(displayID)
+        let height = mode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+        return (max(2, width / 2 * 2), max(2, height / 2 * 2))
+    }
+
     private func applyFittedSize(to config: SCStreamConfiguration) {
         let (width, height) = Self.fittedPixelSize(width: nativePixelSize.width, height: nativePixelSize.height,
                                                   fps: fps, limits: limits, maxSize: maxSize)
@@ -417,11 +463,8 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     func refreshGeometry() async throws {
         guard let stream, let config, displayID != 0 else { return }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        try Task.checkCancellation()
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: displayID)
+        guard CGDisplayIsOnline(displayID) != 0 else { return }
+        let (pixelWidth, pixelHeight) = Self.screenPixels(displayID)
         let color = MediaColor.capture(displayID: displayID, hdr: transport.hdrNegotiated)
         let previousColor = MediaColor(configuration: config)
         let gamutChanged = color != previousColor
@@ -433,11 +476,10 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             setColorTransition(true)
         }
         do {
-            try await stream.updateContentFilter(filter)
-            try await stream.updateConfiguration(config)
             if gamutChanged {
                 applyDisplayState(color: color, fps: self.fps)
             }
+            restartLegacy()
         } catch {
             previousColor.apply(to: config)
             if gamutChanged {
@@ -475,12 +517,8 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     func switchDisplay(to newDisplayID: CGDirectDisplayID, fps: Int? = nil, showCursor: Bool? = nil) async throws {
         guard let stream, let config else { throw MediaError("Capture stream is not active.") }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == newDisplayID }) else {
-            throw MediaError("Display not found.")
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let (pixelWidth, pixelHeight) = Self.pixelSize(for: display, filter: filter, displayID: newDisplayID)
+        guard CGDisplayIsOnline(newDisplayID) != 0 else { throw MediaError("Display not found.") }
+        let (pixelWidth, pixelHeight) = Self.screenPixels(newDisplayID)
         let color = MediaColor.capture(displayID: newDisplayID, hdr: transport.hdrNegotiated)
         let prevDisplayID = self.displayID
         let prevNativeSize = self.nativePixelSize
@@ -506,10 +544,9 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         var configUpdated = false
         do {
-            try await stream.updateConfiguration(config)
             configUpdated = true
             applyDisplayState(color: color, fps: self.fps)
-            try await stream.updateContentFilter(filter)
+            restartLegacy()
         } catch {
             self.displayID = prevDisplayID
             self.nativePixelSize = prevNativeSize
@@ -525,7 +562,6 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                     setColorTransition(true)
                 }
                 do {
-                    try await stream.updateConfiguration(config)
                     applyDisplayState(color: previousColor, fps: prevFps)
                 } catch {
                     appliedColor.apply(to: config)
@@ -561,7 +597,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         if let showCursor {
             config.showsCursor = showCursor
         }
-        try await stream.updateConfiguration(config)
+        restartLegacy()
     }
 
     func pushCapturedFrame(_ image: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool = false) {
@@ -596,6 +632,7 @@ final class MediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        return
         guard activeStreamID == ObjectIdentifier(stream), !queueColorTransition else { return }
         guard type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false),

@@ -35,11 +35,6 @@ enum MediaColor: Equatable {
     @MainActor
     static func supportsHDR(_ displayID: CGDirectDisplayID) -> Bool {
         #if arch(arm64)
-        if #available(macOS 15.0, *) {
-            return NSScreen.screens.first {
-                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
-            }.map { $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 } ?? false
-        }
         #endif
         return false
     }
@@ -56,9 +51,6 @@ enum MediaColor: Equatable {
     }
 
     func apply(to config: SCStreamConfiguration) {
-        if #available(macOS 15.0, *) {
-            config.captureDynamicRange = self == .hdr10 ? .hdrCanonicalDisplay : .SDR
-        }
         config.pixelFormat = pixelFormat
         config.colorSpaceName = colorSpace
         config.colorMatrix = matrix

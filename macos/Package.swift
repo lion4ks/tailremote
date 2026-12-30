@@ -1,4 +1,4 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 5.9
 import Foundation
 import PackageDescription
 
@@ -72,7 +72,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
-        .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
+        .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation"), .linkedFramework("CoreVideo"), .linkedFramework("IOSurface")]),
         .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
         .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
     ]
