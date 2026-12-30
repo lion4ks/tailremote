@@ -5,7 +5,7 @@ import Foundation
 
 /// Launch at login and lock screen access are not available on Monterey.
 final class SMAppService: Sendable {
-    enum Status { case notRegistered, enabled, requiresApproval, notFound }
+    enum Status: Int { case notRegistered, enabled, requiresApproval, notFound }
 
     struct Unsupported: LocalizedError {
         var errorDescription: String? { "This needs macOS 13 or later." }
@@ -35,5 +35,21 @@ struct Duration: Sendable, Equatable {
 extension Task where Success == Never, Failure == Never {
     static func sleep(for duration: Duration) async throws {
         try await Task.sleep(nanoseconds: duration.nanoseconds)
+    }
+}
+
+/// NSLock-backed stand-in with the same calls the app uses.
+final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: State
+
+    init(initialState: State) {
+        state = initialState
+    }
+
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
     }
 }

@@ -3,7 +3,7 @@
 # Nothing in /Applications on this Mac is changed.
 set -euo pipefail
 cd "$(dirname "$0")"
-export MACOSX_DEPLOYMENT_TARGET=12.0 ARCH=x86_64
+export MACOSX_DEPLOYMENT_TARGET=12.3 ARCH=x86_64
 mkdir -p dist
 log="$PWD/dist/build-monterey.log"
 trap 'grep -E "error:|Error |failed" "$log" | sort -u | head -60 | pbcopy; echo "BUILD FAILED. Error lines are on your clipboard: paste them into the chat. Full log: $log"' ERR

@@ -54,7 +54,7 @@ let mbedtlsSSLLib = dtlsServerOnly
 
 let package = Package(
     name: "TailRemote",
-    platforms: [.macOS(.v12)],
+    platforms: [.macOS("12.3")],
     products: [.executable(name: "TailRemote", targets: ["TailRemote"])],
     targets: [
         .target(
