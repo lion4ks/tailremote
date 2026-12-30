@@ -6,6 +6,9 @@ if [ "$(git branch --show-current)" != ventura-intel ] || [ -n "$(git status --p
   echo "Expected a clean ventura-intel branch. Paste the output of 'git status' into the chat."
   exit 1
 fi
+git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/LewisOrton/tailremote.git
+git config user.name >/dev/null || git config user.name lion4ks
+git config user.email >/dev/null || git config user.email lion4ks@users.noreply.github.com
 git fetch -q --tags upstream
 latest=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -1)
 echo "Newest release: $latest"
